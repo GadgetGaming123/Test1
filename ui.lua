@@ -32,13 +32,14 @@ function UI.begin(w, h)
   UI.W, UI.H, UI.px, UI.PW = w or 120, h or 256, 0, w or 120
   for i = 0, 11 do layers[i].ns, layers[i].nt = 0, 0 end
   UI.hits = {}
-  UI.ox, UI.oy, UI.alpha = 0, 0, 1
+  UI.ox, UI.oy, UI.alpha, UI.mask = 0, 0, 1, 0
   UI.clip()
 end
 
 function UI.clip(x, y, w, h)
   UI.cx0, UI.cy0 = (x or 0) + UI.px, y or 0
   UI.cx1, UI.cy1 = UI.cx0 + (w or UI.PW), UI.cy0 + (h or UI.H)
+  UI.cx0 = math.max(UI.cx0, UI.mask or 0)  -- nothing draws under the slide-out menu
 end
 
 function UI.finish()
@@ -170,6 +171,11 @@ function UI.text(layer, str, x, y, size, color, align, a, bold)
   if a <= 0.05 or str == "" then return end
   if y < UI.cy0 - 0.5 or y + 8 * size > UI.cy1 + 0.5 or y < 0 or y + 8 * size > UI.H then return end
   if x < -0.5 or x > UI.W + 0.5 then return end
+  -- text can't be cut in half, so nudge it back inside the screen (long names near an edge)
+  local tw = UI.width(str, size, bold)
+  local lead = align == "CENTER" and tw / 2 or (align == "RIGHT" and tw or 0)
+  if (UI.mask or 0) > 0 and x - lead < UI.mask - 0.5 then return end
+  if tw <= UI.W then x = math.max(lead, math.min(x, UI.W - tw + lead)) end
   local L = layers[layer]
   L.nt = L.nt + 1
   local task = L.t[L.nt]
