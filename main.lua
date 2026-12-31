@@ -1,0 +1,455 @@
+-- Pebble: a clientside phone held in your left hand
+models.phone:setVisible(false)
+if not host:isHost() then return end
+
+local P = require("core")
+require("apps"); require("messages"); require("camera"); require("facetime"); require("heads"); require("tools"); require("maps"); require("music"); require("paint")
+local UI, S, cfg, Store = P.UI, P.S, P.cfg, P.Store
+local phone = models.phone.LeftArm.Phone
+local Duo = require("duo")
+
+models.phone:setVisible(true)
+phone:setVisible(false)
+Store.load()
+UI.font = (P.fonts[cfg.font] or P.fonts[1])[2]
+
+function P.applyBody()
+  local c = UI.col((P.bodies[cfg.body] or P.bodies[1])[2])
+  phone.Frame:setColor(c)
+  phone.Back:setColor(c)
+end
+P.applyBody()
+
+-- Where the vanilla left arm puts things in first person: view = Q * bb / 16 + T
+local Q = { { 0.332803, 0.368664, -0.867945 }, { -0.682725, -0.540706, -0.49145 }, { -0.650483, 0.756124, 0.071747 } }
+local T = { -0.906867, -0.288446, -1.906241 }
+local UNIT = 0.00219          -- blocks per phone unit
+local TAN = math.tan(math.rad(35))  -- hands always render at 70 fov
+
+-- x, y, z in view space, then size, yaw, pitch
+-- (idle and away sit further back; holding Alt brings the phone up close again)
+local poses = {
+  away = { -0.59, -1.12, -0.73, 0.75, 35, -25 },
+  idle = { -0.472, -0.254, -0.73, 0.75, 16, -6 },
+  use = { -0.258, -0.062, -0.62, 1.0, 0, 0 },
+  camera = { -0.205, -0.028, -0.62, 1.0, 0, 0 },
+}
+local cur = { -0.59, -1.12, -0.73, 0.75, 35, -25, 0 }  -- the last one is the roll (landscape)
+
+-- how the screen is being used
+local fold, foldMoved = 0, false       -- Duo: 0 closed .. 1 open
+local DEPTH = 5.1                       -- the screen's front face is this far in front of the middle of the phone
+local function isDuo() return cfg.model == "duo" end
+local function wideApp() return S.out and (S.page == "camera" or S.page == "ar") end
+local function viewMode()
+  if isDuo() then return fold > 0.97 and "duo" or "portrait" end
+  return wideApp() and "land" or "portrait"
+end
+local function canvas()
+  local m = viewMode()
+  if m == "land" then return 256, 120, m end
+  if m == "duo" then return 240, 256, m end
+  return 120, 256, m
+end
+
+-- big, centred and close to your face, as large as fits the window
+local function fullscreen(w, h)
+  local win = client.getWindowSize()
+  local d = 0.5
+  local size = math.min(0.9 * 2 * TAN * d * (win.x / win.y) / (w * UNIT), 0.84 * 2 * TAN * d / (h * UNIT))
+  return { 0, 0, -(d + DEPTH * size * UNIT), size, 0, 0 }
+end
+
+local function target()
+  local p, roll = poses.away, 0
+  if S.out then
+    if wideApp() then
+      if isDuo() then p = fullscreen(254, 268) else p = fullscreen(268, 136); roll = 90 end
+      return { p[1], p[2], p[3], p[4], p[5], p[6], roll }
+    end
+    p = S.using and poses.use or poses.idle
+    if isDuo() and S.unfolded then p = S.using and { 0, -0.01, -0.68, 0.95, 0, 0 } or { -0.34, -0.22, -0.78, 0.66, 14, -5 } end
+    p = { p[1] + cfg.nudgeX * 0.012, p[2] + cfg.nudgeY * 0.012, p[3], p[4] * cfg.size, p[5], p[6] }
+  end
+  return { p[1], p[2], p[3], p[4], p[5], p[6], 0 }
+end
+
+-- View bobbing: in first person, Figura passes the RENDER event the exact bobbing transform the game is
+-- about to apply to your hands, so it can be undone for the left one
+local function bobbing(matrix)
+  if not matrix then return nil end
+  local o = matrix:apply(0, 0, 0)
+  local c = { matrix:apply(1, 0, 0) - o, matrix:apply(0, 1, 0) - o, matrix:apply(0, 0, 1) - o }
+  -- bobbing is tiny. Anything bigger (the jolt when you get hurt) is left alone
+  if c[1].x < 0.999 or c[2].y < 0.999 or c[3].z < 0.999 or o:length() > 0.4 then return nil end
+  return { o = o, c = c }
+end
+
+-- shifts the vanilla arm and sleeve; the phone is attached to the arm, so it moves with them
+local function moveArm(v)
+  vanilla_model.LEFT_ARM:setPos(v)
+  vanilla_model.LEFT_SLEEVE:setPos(v)
+end
+
+local function placeFirstPerson(bob)
+  local x, y, z, size, yaw, pitch, roll = table.unpack(cur)
+  local cy, sy = math.cos(math.rad(180 + yaw)), math.sin(math.rad(180 + yaw))
+  local cp, sp = math.cos(math.rad(pitch)), math.sin(math.rad(pitch))
+  local D = { { cy, sy * sp, sy * cp }, { 0, cp, -sp }, { -sy, cy * sp, cy * cp } }  -- Ry * Rx
+  local cr, sr = math.cos(math.rad(roll)), math.sin(math.rad(roll))
+  for j = 1, 3 do D[1][j], D[2][j] = cr * D[1][j] - sr * D[2][j], sr * D[1][j] + cr * D[2][j] end
+  if bob then
+    local c = bob.c
+    local function undo(a, b, d) -- the reverse of the bobbing rotation
+      return c[1].x * a + c[1].y * b + c[1].z * d, c[2].x * a + c[2].y * b + c[2].z * d, c[3].x * a + c[3].y * b + c[3].z * d
+    end
+    -- where the phone has to be so that bobbing carries it back to where we want it
+    local px, py, pz = undo(x - bob.o.x, y - bob.o.y, z - bob.o.z)
+    local dx, dy, dz = px - x, py - y, pz - z
+    moveArm(vectors.vec3(
+      16 * (Q[1][1] * dx + Q[2][1] * dy + Q[3][1] * dz),
+      16 * (Q[1][2] * dx + Q[2][2] * dy + Q[3][2] * dz),
+      16 * (Q[1][3] * dx + Q[2][3] * dy + Q[3][3] * dz)))
+    for j = 1, 3 do D[1][j], D[2][j], D[3][j] = undo(D[1][j], D[2][j], D[3][j]) end
+  else
+    moveArm(nil)
+  end
+  local R = {}
+  for i = 1, 3 do
+    R[i] = {}
+    for j = 1, 3 do R[i][j] = Q[1][i] * D[1][j] + Q[2][i] * D[2][j] + Q[3][i] * D[3][j] end
+  end
+  local ry = math.asin(math.max(-1, math.min(1, -R[3][1])))
+  local rx = math.atan2(R[3][2], R[3][3])
+  local rz = math.atan2(R[2][1], R[1][1])
+  local d = { x - T[1], y - T[2], z - T[3] }
+  phone:setPos(
+    16 * (Q[1][1] * d[1] + Q[2][1] * d[2] + Q[3][1] * d[3]),
+    16 * (Q[1][2] * d[1] + Q[2][2] * d[2] + Q[3][2] * d[3]),
+    16 * (Q[1][3] * d[1] + Q[2][3] * d[2] + Q[3][3] * d[3]))
+  phone:setRot(math.deg(rx), math.deg(ry), math.deg(rz))
+  phone:setScale(size * UNIT * 16)
+end
+
+-- cursor position in screen units. The content is always upright, whichever way the phone is turned
+local function cursor()
+  local win, m = client.getWindowSize(), client.getMousePos()
+  local x, y, z, size = table.unpack(cur)
+  local w, h = canvas()
+  local f = (win.y / 2) / TAN
+  local depth = -z - DEPTH * size * UNIT
+  local sx, sy = win.x / 2 + x * f / -z, win.y / 2 - y * f / -z
+  local ppu = size * UNIT * f / depth
+  return w / 2 + (m.x - sx) / ppu, h / 2 + (m.y - sy) / ppu
+end
+
+local function setUsing(on)
+  if on and not S.out then return end
+  S.using = on
+  if not on then S.focus = false; UI.hover = nil; P.editDone() end
+  host:setUnlockCursor(on)
+  P.redraw()
+end
+
+local function setOut(on)
+  S.out = on
+  if on then
+    phone:setVisible(true)
+    P.showUnread()
+    if S.incoming then P.go("incoming") elseif cfg.lock and not S.call then S.stack = {}; P.go("lock", true) end
+    if S.page == "lock" and not cfg.lock then P.home() end
+  else
+    setUsing(false)
+    if S.page == "camera" or S.page == "ar" then P.back() end
+  end
+  renderer:setRenderLeftArm(on or nil)
+  vanilla_model.LEFT_ITEM:setVisible(not on)
+  P.redraw()
+end
+
+-- action wheel and keys
+local wheel = action_wheel:newPage("pebble")
+if not action_wheel:getCurrentPage() then action_wheel:setPage(wheel) end
+local pull = wheel:newAction():title("Phone: take out"):item("minecraft:recovery_compass")
+pull:setOnLeftClick(function() setOut(not S.out); pull:title(S.out and "Phone: put away" or "Phone: take out") end)
+wheel:newAction():title("Use phone (cursor)"):item("minecraft:spyglass"):setOnLeftClick(function()
+  if not S.out then setOut(true); pull:title("Phone: put away") end
+  setUsing(true)
+end)
+
+keybinds:newKeybind("Pebble: use phone", "key.keyboard.up").press = function()
+  if S.out then setUsing(not S.using); return true end
+end
+local hold = keybinds:newKeybind("Pebble: hold for cursor", "key.keyboard.left.alt")
+hold.press = function()
+  if not S.out then setOut(true); pull:title("Phone: put away") end
+  if not S.using then S.held = true; setUsing(true) end
+  return true
+end
+hold.release = function()
+  -- in a text box the cursor stays on, because Windows sends no letters while Alt is down (Esc leaves)
+  if S.held and not S.focus then setUsing(false) end
+  S.held = false
+end
+keybinds:newKeybind("Pebble: camera shutter", "key.keyboard.down").press = function()
+  if S.out and S.page == "camera" then P.shutter(); return true end
+end
+
+-- testing: skip the wait for them to pick up
+local instant = wheel:newAction():title("Test: wait for pickup"):item("minecraft:bell")
+instant:setOnToggle(function(on)
+  P.instantAnswer = on
+  instant:title(on and "Test: skipping pickup" or "Test: wait for pickup")
+  if on then P.answered() end
+end)
+
+-- input -----------------------------------------------------------------
+function events.KEY_PRESS(key, action, mods)
+  if not S.out or host:getScreen() then return end
+  if not S.using then return end
+  if action == 0 then return end
+  if key == 265 then if action == 1 then setUsing(false) end return true end
+  if key == 256 then  -- escape
+    if action == 1 then
+      if S.focus and S.page == "chat" then S.focus = false; P.redraw() else setUsing(false) end
+    end
+    return true
+  end
+  if S.focus then
+    if key == 86 and mods % 4 >= 2 then           -- ctrl+v
+      for _, ch in ipairs(UI.chars((host:getClipboard() or ""):gsub("[%c]", " "))) do P.type(ch) end
+    elseif key == 259 then P.backspace()
+    elseif (key == 257 or key == 335) and action == 1 then P.enter()
+    end
+    return key < 290 or key > 301   -- swallow everything except F-keys
+  end
+end
+
+function events.CHAR_TYPED(char)
+  if S.out and S.using and S.focus and not host:getScreen() then P.type(char) end
+end
+
+function events.MOUSE_PRESS(button, action)
+  if not (S.out and S.using) or host:getScreen() or action_wheel:isEnabled() then return end
+  if action ~= 1 then
+    if action == 0 and button == 0 then P.release(); P.redraw() end
+    return true
+  end
+  if button == 0 then
+    local x, y = cursor()
+    local h = UI.at(x, y)
+    local tx = x - (S.toastX or 0)
+    if S.toast and y < 46 and tx > 0 and tx < 120 and y > 14 and S.toast.fn then
+      local fn = S.toast.fn; S.toast = nil; fn()
+    elseif h and h.down then h.down()  -- apps wait for the button to come back up
+    elseif h then h.fn() end
+    P.redraw()
+  elseif button == 1 then
+    if S.edit then P.editDone() elseif S.page == "paint" and P.paintUndo then P.paintUndo() else P.back() end
+  end
+  return true
+end
+
+function events.MOUSE_SCROLL(dir)
+  if not S.out or host:getScreen() or action_wheel:isEnabled() then return end
+  local page = P.pages[S.page]
+  if S.page == "camera" then P.zoomStep(dir) return true end
+  if S.page == "ar" then return true end
+  if not S.using then return end
+  local d = dir > 0 and -22 or 22
+  if S.page == "chat" then d = -d end
+  P.scrollBy(page, d)
+  return true
+end
+
+function events.CHAT_RECEIVE_MESSAGE(message, raw)
+  return P.onChat(message, raw)  -- false hides the message from chat
+end
+
+-- loop ------------------------------------------------------------------
+local lastMinute, saveIn = -1, 0
+function events.TICK()
+  S.t = S.t + 1
+  local c = S.call
+  if c then
+    c.t = c.t + 1
+    if c.inviteIn then
+      c.inviteIn = c.inviteIn - 1
+      if c.inviteIn <= 0 then c.inviteIn = nil; if c.state == "calling" then P.invite() end end
+    end
+    if c.state == "manual" then  -- send the invite once the voice chat menu has been used and closed
+      local scr = host:getScreen()
+      if scr and scr:lower():find("voicechat", 1, true) then c.inMenu = true
+      elseif not scr and c.inMenu then c.inMenu = false; P.invite() end
+    end
+    if S.t % 20 == 0 then P.redraw() end  -- call timer, on the call screens and the green button
+  end
+  if S.toastT > 0 then S.toastT = S.toastT - 1; if S.toastT == 0 then S.toast = nil; P.redraw() end end
+  if S.pressedT and S.pressedT > 0 then S.pressedT = S.pressedT - 1; if S.pressedT == 0 then P.redraw() end end
+  if P.cam.flash > 0 then P.cam.flash = P.cam.flash - 1; P.redraw() end
+  local m = client.getDate().minute
+  if m ~= lastMinute then lastMinute = m; P.redraw() end
+  if (S.page == "chat" or S.page == "note") and S.focus and S.t % 10 == 0 then P.redraw() end
+  if (S.page == "call" or S.page == "incoming" or S.page == "ringing") and S.t % 2 == 0 then P.redraw() end
+  if (S.page == "phone" or S.page == "addcontact") and S.t % 40 == 0 then P.redraw() end
+  if S.page == "facetime" and c and c.state == "calling" then P.redraw() end
+  -- photo wallpaper is loaded late so a big image can't break startup
+  if S.t == 20 then P.loadPhotoWall() end
+  if Store.dirty then saveIn = saveIn + 1; if saveIn >= 40 then Store.saveHistory(); saveIn = 0 end end
+  P.lib.tick()
+  P.callTick()
+  P.timerTick()
+  P.notesTick()
+  P.mapsTick()
+  P.homeTick()
+  P.musicTick()
+  P.trailTick()
+  P.heads.tick()
+  P.ft.tick()
+  -- camera zoom only changes the world view, never the hand
+  local cam = P.cam
+  local want = (S.out and S.page == "camera") and cam.zoom or 1
+  cam.shown = cam.shown + (want - cam.shown) * 0.4
+  if math.abs(cam.shown - want) < 0.01 then cam.shown = want end
+  renderer:setFOV(cam.shown ~= 1 and 1 / cam.shown or nil)
+  if S.using and host:getScreen() then setUsing(false) end
+end
+
+local last = client.getSystemTime()
+local function draw()
+  local w, h, mode = canvas()
+  UI.begin(w, h)
+  local page = P.pages[S.page] or P.pages.home
+  local wide = wideApp() and (mode == "land" or mode == "duo")
+  local paneX = 0
+  if mode == "duo" and not wide then
+    -- two screens: the home grid (or, on the home page itself, widgets) on the left
+    UI.pane(0, 120)
+    if S.page == "home" or S.page == "lock" then P.widgetsPane() else P.pages.home.draw() end
+    paneX = 120
+    UI.pane(120, 120)
+  end
+  local e = 1 - (1 - S.anim) ^ 3
+  UI.ox, UI.oy, UI.alpha = wide and 0 or (1 - e) * 14, (1 - e) * 10, 0.25 + 0.75 * e
+  page.draw()
+  UI.ox, UI.oy, UI.alpha = 0, 0, 1
+  UI.pane(wide and math.floor(w / 2 - 60) or paneX, 120)
+  S.toastX = UI.px
+  if S.toast then
+    local y = 17 - math.max(0, S.toastT - 94) * 4
+    if y >= 0 then
+      UI.rect(10, 6, y, 108, 26, UI.col("#202330"), 0.97, 9)
+      UI.text(11, UI.fit(S.toast.title, 98, 0.8, true), 12, y + 4, 0.8, "#ffffff", "LEFT", 1, true)
+      UI.text(11, UI.fit(S.toast.body, 98, 0.7), 12, y + 15, 0.7, "#c3c7d6")
+    end
+  end
+  UI.pane(0, w)
+  if S.using and S.hl and S.page ~= "paint" then  -- the outline that glides to whatever you point at
+    local x, y, bw, bh, a = S.hl[1], S.hl[2], S.hl[3], S.hl[4], S.hl[5]
+    local c = UI.col(P.accent())
+    UI.rect(11, x + 3, y - 1, bw - 6, 1, c, a, 0.5); UI.rect(11, x + 3, y + bh, bw - 6, 1, c, a, 0.5)
+    UI.rect(11, x - 1, y + 3, 1, bh - 6, c, a, 0.5); UI.rect(11, x + bw, y + 3, 1, bh - 6, c, a, 0.5)
+  end
+  if S.using and S.cx and S.cx >= 0 and S.cx <= w and S.cy >= 0 and S.cy <= h then
+    UI.rect(11, S.cx - 3, S.cy - 3, 6, 6, UI.col("#ffffff"), 0.45, 3)
+  end
+  UI.finish()
+end
+
+-- ease the hover outline towards the thing under the cursor
+local function glide(dt)
+  local h = S.using and S.cx and UI.at(S.cx, S.cy)
+  local goal = h and h.id ~= "homebar" and h.id ~= "notebody" and h.id ~= "display" and { h[1], h[2], h[3] - h[1], h[4] - h[2], 0.9 }
+  if not goal then
+    if S.hl then S.hl[5] = S.hl[5] - dt * 6; S.dirty = true; if S.hl[5] <= 0 then S.hl = nil end end
+    return
+  end
+  if not S.hl then S.hl = { goal[1], goal[2], goal[3], goal[4], 0 } end
+  local k, moving = 1 - math.exp(-dt * 20), false
+  for i = 1, 5 do
+    local d = goal[i] - S.hl[i]
+    if math.abs(d) > (i == 5 and 0.02 or 0.3) then S.hl[i] = S.hl[i] + d * k; moving = true else S.hl[i] = goal[i] end
+  end
+  if moving then S.dirty = true end
+end
+
+-- the body follows the mode: rolled, unfolded, or see-through for the camera and AR
+local lastLook
+local function dress(dt)
+  local goal = (isDuo() and S.out and (S.unfolded or wideApp())) and 1 or 0
+  if fold ~= goal then
+    fold = fold + (goal - fold) * (1 - math.exp(-dt * 16))
+    if math.abs(goal - fold) < 0.02 then fold = goal end
+    S.dirty = true
+  end
+  local mode, wide = viewMode(), wideApp()
+  local duo = isDuo()
+  local see = wide and (mode == "land" or mode == "duo")
+  phone.Frame:setVisible(not duo)
+  phone.Back:setVisible(not duo and not see)
+  if duo then Duo.update(fold, see, (P.bodies[cfg.body] or P.bodies[1])[2]) else Duo.hide() end
+  UI.place(mode == "land" and 90 or 0, (duo and mode == "portrait") and Duo.hinge(fold) - 60 or 0)
+  local look = mode .. tostring(see)
+  if look ~= lastLook then lastLook = look; S.dirty = true; S.hl = nil end
+  -- the arm and the game's HUD would be in the way of a big screen
+  local big = see and true or false
+  local noArm = big or (duo and fold > 0)
+  vanilla_model.LEFT_ARM:setVisible((not noArm) and nil)
+  vanilla_model.LEFT_SLEEVE:setVisible((not noArm) and nil)
+  if big ~= S.big then
+    S.big = big
+    renderer:setRenderHUD((not big) and nil)
+    renderer:setRenderCrosshair((not big) and nil)
+  end
+end
+
+function events.RENDER(delta, context, matrix)
+  local now = client.getSystemTime()
+  local dt = math.min((now - last) / 1000, 0.1)
+  last = now
+  local goal = target()
+  local k = 1 - math.exp(-dt * 13)
+  for i = 1, 7 do cur[i] = cur[i] + (goal[i] - cur[i]) * k end
+  if context ~= "FIRST_PERSON" then moveArm(nil) end
+  if not phone:getVisible() then
+    moveArm(nil)
+    if S.big ~= false then S.big = false; renderer:setRenderHUD(nil); renderer:setRenderCrosshair(nil) end
+    return
+  end
+  if not S.out and cur[2] < -0.9 then phone:setVisible(false) moveArm(nil) return end
+
+  if context == "FIRST_PERSON" then
+    vanilla_model.LEFT_ARM:setOffsetRot(0, 0, 0)
+    placeFirstPerson(bobbing(matrix))
+  elseif context == "RENDER" then
+    vanilla_model.LEFT_ARM:setOffsetRot(S.out and 40 or 0, 0, 0)
+    phone:setPos(-6, 12, -2.5):setRot(85, 180, 0):setScale(0.032)
+  end
+
+  dress(dt)
+  if S.anim < 1 then S.anim = math.min(1, S.anim + dt * 5); S.dirty = true end
+  local page = P.pages[S.page]
+  if page.target and page.target ~= (page.scroll or 0) then
+    local s = (page.scroll or 0) + (page.target - (page.scroll or 0)) * (1 - math.exp(-dt * 18))
+    page.scroll = math.abs(page.target - s) < 0.3 and page.target or s
+    S.dirty = true
+  end
+  if S.using then
+    local x, y = cursor()
+    if not S.cx or math.abs(x - S.cx) + math.abs(y - S.cy) > 0.6 then
+      S.cx, S.cy = x, y
+      local h = UI.at(x, y)
+      UI.hover = h and h.id
+      S.dirty = true
+    end
+  end
+  glide(dt)
+  if S.toast and S.toastT > 94 then S.dirty = true end
+  if S.dirty then S.dirty = false; draw() end
+  P.ft.render(delta)
+end
+
+function events.POST_WORLD_RENDER()
+  P.ft.postWorld()
+  P.capture()
+end
